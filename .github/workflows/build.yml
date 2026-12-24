@@ -1,0 +1,140 @@
+# Tests, then the programs for Linux and Windows.
+#
+# They are kept with each run (Actions tab -> a run -> Artifacts).  Pushing a tag such as
+# v0.1.0 also puts them on a release.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # An old C library (glibc 2.28), so the window program also runs on RHEL 8 and later.
+    # The command line is fully static and runs on any 64-bit Linux.
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target x86_64-unknown-linux-musl
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: linux-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/workflows/build.yml') }}
+      - name: Test
+        run: cargo test --locked --release
+      - name: Build
+        run: |
+          cargo build --locked --release -p rtlgraph --target x86_64-unknown-linux-musl
+          cargo build --locked --release -p rtlgraph-gui
+      - name: Pack
+        run: |
+          mkdir -p dist/rtlgraph
+          cp target/x86_64-unknown-linux-musl/release/rtlgraph target/release/rtlgraph-gui README.md dist/rtlgraph/
+          tar -C dist -czf rtlgraph-linux-x86_64.tar.gz rtlgraph
+          file dist/rtlgraph/rtlgraph
+          ldd dist/rtlgraph/rtlgraph || true
+          echo "newest glibc symbol the window program needs:"
+          objdump -T dist/rtlgraph/rtlgraph-gui | grep -oE "GLIBC_[0-9.]+" | sort -Vu | tail -1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rtlgraph-linux-x86_64
+          path: rtlgraph-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  # Use the packed Linux programs the way a user would.
+  check-linux:
+    needs: linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: rtlgraph-linux-x86_64
+      - run: tar xzf rtlgraph-linux-x86_64.tar.gz
+      - name: Same output as the Python version
+        run: |
+          git clone --depth 1 https://github.com/ararajs/rtlgraph.git ../python
+          python3 tests/suite_compare.py ../python rtlgraph/rtlgraph
+          python3 tests/fuzz.py ../python rtlgraph/rtlgraph 40 "$GITHUB_RUN_NUMBER"000000 || true
+      - name: Without a display it prints the tree
+        run: |
+          env -u DISPLAY -u WAYLAND_DISPLAY rtlgraph/rtlgraph -f examples/files.f | tee tree.txt
+          grep -q "u_fifo : sync_fifo" tree.txt
+      - name: Window
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy xvfb libgl1-mesa-dri libglx-mesa0 libegl1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+          xvfb-run -a -s "-screen 0 1600x1000x24" timeout 60 rtlgraph/rtlgraph-gui -f examples/files.f \
+            --script "pin u_fifo.empty; shot window.png; quit"
+          test -s window.png
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-window
+          path: window.png
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      # nothing to install next to the programs
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/workflows/build.yml') }}
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+        shell: bash
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Pack
+        shell: bash
+        run: |
+          mkdir -p dist/rtlgraph
+          cp target/release/rtlgraph.exe target/release/rtlgraph-gui.exe README.md dist/rtlgraph/
+          cd dist && 7z a ../rtlgraph-windows-x86_64.zip rtlgraph
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rtlgraph-windows-x86_64
+          path: rtlgraph-windows-x86_64.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, check-linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rtlgraph-*
+          merge-multiple: true
+      - run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "rtlgraph $GITHUB_REF_NAME" --generate-notes rtlgraph-linux-x86_64.tar.gz rtlgraph-windows-x86_64.zip
+        env:
+          GH_TOKEN: ${{ github.token }}
