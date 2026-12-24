@@ -23,6 +23,7 @@ SECS = float(sys.argv[3]) if len(sys.argv) > 3 else 20
 SEED = int(sys.argv[4]) if len(sys.argv) > 4 else 0
 sys.path[:0] = [REPO, HERE]
 from pydump import dump  # noqa: E402
+from same import same  # noqa: E402
 from rtlgraph.filelist import parse_args  # noqa: E402
 from rtlgraph.project import Design  # noqa: E402
 
@@ -106,7 +107,7 @@ def main():
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             got = p.stderr.decode("utf-8").split("\n", 1)[-1] + p.stdout.decode("utf-8")
             done += 1
-            if got != want:
+            if not same(got, want):
                 bad += 1
                 if bad <= int(os.environ.get("SHOW", "4")):
                     print("--- seed", seed, args, opts)

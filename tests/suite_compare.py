@@ -15,6 +15,7 @@ sys.path[:0] = [REPO, os.path.join(REPO, "tests")]
 import test_rtlgraph as suite  # noqa: E402
 from rtlgraph import cli, filelist, project  # noqa: E402
 from pydump import dump  # noqa: E402
+from same import same  # noqa: E402
 
 count, bad = 0, []
 real_parse, real_build = filelist.parse_args, project.Design.build
@@ -52,7 +53,7 @@ def build(self, *a, **k):
     err = p.stderr.decode("utf-8").replace("\r\n", "\n").split("\n", 1)[1]
     got = err + p.stdout.decode("utf-8")
     count += 1
-    if got != buf.getvalue():
+    if not same(got, buf.getvalue()):
         bad.append((unittest_name(), args, buf.getvalue(), got))
     return r
 

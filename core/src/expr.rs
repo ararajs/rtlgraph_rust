@@ -1,12 +1,12 @@
-//! Constant expressions for widths and parameters.
+//! Constant expressions for widths and parameters, worked out by SystemVerilog's rules:
+//! its operator precedence, integer division that cuts towards zero, real division as
+//! soon as one side is real, and rounding to the nearest integer where a real becomes one.
 //!
-//! Follows the Python tool exactly, including its operator precedence (Python's) and
-//! what it gives up on.
+//! The Python version (expr.py) works the same way, down to what it gives up on.
 
 use std::collections::HashMap;
 
 use num_bigint::BigInt;
-use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
 use crate::lexer::{scan, Raw};
@@ -33,12 +33,20 @@ impl Val {
     fn int(b: bool) -> Val {
         Val::Int(BigInt::from(b as u8))
     }
-    /// Truncated to an integer.
+    /// A real becomes the nearest integer, halves away from zero.
     pub fn to_int(&self) -> Option<BigInt> {
         match self {
             Val::Int(i) => Some(i.clone()),
-            Val::Float(f) if f.is_finite() => num_bigint::ToBigInt::to_bigint(&f.trunc()),
-            _ => None,
+            Val::Float(f) => num_bigint::ToBigInt::to_bigint(&f.round()),
+        }
+    }
+    /// Value of a parameter declared with this type: real <-> integer as needed.
+    pub fn typed(self, dtype: &str) -> Option<Val> {
+        match (dtype.split_whitespace().next(), &self) {
+            (None, _) => Some(self),
+            (Some("real" | "shortreal" | "realtime"), _) => Some(Val::Float(self.f())).filter(|v| v.f().is_finite()),
+            (_, Val::Float(_)) => self.to_int().map(Val::Int),
+            _ => Some(self),
         }
     }
 }
@@ -47,7 +55,18 @@ impl std::fmt::Display for Val {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Val::Int(i) => write!(f, "{i}"),
-            Val::Float(x) => write!(f, "{x:?}"),
+            Val::Float(x) => {
+                // 12 digits, which hides noise such as 0.1 + 0.2
+                let x: f64 = format!("{x:.11e}").parse().unwrap_or(*x);
+                let t = format!("{x:?}");
+                match t.split_once('e') {
+                    Some((m, e)) => {
+                        let (sign, n) = e.strip_prefix('-').map_or(('+', e), |n| ('-', n));
+                        write!(f, "{m}e{sign}{n:0>2}")
+                    }
+                    None => write!(f, "{t}"),
+                }
+            }
         }
     }
 }
@@ -119,245 +138,203 @@ pub fn evaluate(text: &str, env: &dyn Look) -> Option<Val> {
     if t.bytes().all(|c| c.is_ascii_digit()) {
         return BigInt::parse_bytes(t.as_bytes(), 10).map(Val::Int);
     }
-    eval_tokens(&tokens(t), env)
+    let toks = tokens(t);
+    let mut p = Eval { toks: &toks, i: 0, depth: 0, env };
+    let v = p.ternary().ok()?;
+    v.filter(|_| p.i == toks.len())
 }
 
-fn eval_tokens(t: &[T], env: &dyn Look) -> Option<Val> {
-    if t.is_empty() {
-        return None;
-    }
-    if t.iter().any(|x| x.1 == "?") {
-        return ternary(t, env);
-    }
-    let mut v = Vec::with_capacity(t.len());
-    // a negative constant takes part as "-N", as text would
-    let push = |v: &mut Vec<P>, x: Val| match x {
-        Val::Int(i) if i.is_negative() => v.extend([P::Op("-"), P::Num(Val::Int(-i))]),
-        Val::Float(f) if f < 0.0 => v.extend([P::Op("-"), P::Num(Val::Float(-f))]),
-        x => v.push(P::Num(x)),
-    };
-    let mut it = t.iter().copied().enumerate();
-    while let Some((n, (k, s))) = it.next() {
-        match k {
-            Raw::Num => v.push(P::Num(num_value(s)?)),
-            Raw::Id | Raw::Esc => match t.get(n + 1..n + 3) {
-                Some(&[(_, "::"), (Raw::Id | Raw::Esc, name)]) => {
-                    push(&mut v, env.scoped(s, name)?);
-                    it.nth(1);
-                }
-                _ => push(&mut v, env.look(s)?.clone()),
-            },
-            Raw::Sys => match s {
-                "$clog2" | "$signed" | "$unsigned" => v.push(P::Fun(s == "$clog2")),
-                _ => return None,
-            },
-            Raw::Op => v.push(P::Op(match s {
-                "<<<" => "<<",
-                ">>>" => ">>",
-                "+" | "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | "&" | "|" | "^" | "~" | "(" | ")" | "=="
-                | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" | "!" => s,
-                _ => return None,
-            })),
-            _ => return None,
-        }
-    }
-    let mut p = Ev { v: &v, i: 0 };
-    let r = p.or()?;
-    if p.i != v.len() {
-        return None;
-    }
-    Some(match r {
-        Val::Float(f) if f.is_finite() && f.fract() == 0.0 => Val::Int(num_bigint::ToBigInt::to_bigint(&f)?),
-        r => r,
-    })
-}
+struct Syntax;
+/// A part that can't be worked out is None, which only matters if the result depends on
+/// it: 0 && X is 0, and 1 ? 2 : X is 2.
+type Part = Result<Option<Val>, Syntax>;
 
-fn ternary(t: &[T], env: &dyn Look) -> Option<Val> {
-    let (mut depth, mut q) = (0, None);
-    for (i, x) in t.iter().enumerate() {
-        match (x.1, q) {
-            ("(" | "[" | "{", _) => depth += 1,
-            (")" | "]" | "}", _) => depth -= 1,
-            ("?", None) if depth == 0 => q = Some(i),
-            (":", Some(q)) if depth == 0 => {
-                let c = eval_tokens(&t[..q], env)?;
-                return eval_tokens(if c.truth() { &t[q + 1..i] } else { &t[i + 1..] }, env);
-            }
-            _ => {}
-        }
-    }
-    None
-}
+/// Binary operators, loosest first.
+const LEVELS: [&[&str]; 11] = [
+    &["||"], &["&&"], &["|"], &["^", "~^", "^~"], &["&"], &["==", "!=", "===", "!=="], &["<", "<=", ">", ">="],
+    &["<<", ">>", "<<<", ">>>"], &["+", "-"], &["*", "/", "%"], &["**"],
+];
 
-enum P<'a> {
-    Num(Val),
-    Op(&'a str),
-    /// $clog2 (true) or a function that returns its argument
-    Fun(bool),
-}
-
-struct Ev<'a> {
-    v: &'a [P<'a>],
+struct Eval<'a> {
+    toks: &'a [T<'a>],
     i: usize,
+    depth: u32,
+    env: &'a dyn Look,
 }
 
-impl Ev<'_> {
-    fn op(&self) -> &str {
-        match self.v.get(self.i) {
-            Some(P::Op(s)) => s,
+impl<'a> Eval<'a> {
+    fn op(&self) -> &'a str {
+        match self.toks.get(self.i) {
+            Some((Raw::Op, s)) => s,
             _ => "",
         }
     }
-    fn eat(&mut self, s: &str) -> bool {
-        let hit = self.op() == s;
-        self.i += hit as usize;
-        hit
-    }
-    fn or(&mut self) -> Option<Val> {
-        let mut x = self.and()?;
-        while self.eat("||") {
-            let y = self.and()?;
-            if !x.truth() {
-                x = y;
-            }
+    fn expect(&mut self, s: &str) -> Result<(), Syntax> {
+        if self.op() != s {
+            return Err(Syntax);
         }
-        Some(x)
+        self.i += 1;
+        Ok(())
     }
-    fn and(&mut self) -> Option<Val> {
-        let mut x = self.not()?;
-        while self.eat("&&") {
-            let y = self.not()?;
-            if x.truth() {
-                x = y;
-            }
+
+    fn ternary(&mut self) -> Part {
+        self.depth += 1;
+        if self.depth > 60 {
+            return Err(Syntax);
         }
-        Some(x)
-    }
-    fn not(&mut self) -> Option<Val> {
-        if self.eat("!") {
-            return Some(Val::int(!self.not()?.truth()));
-        }
-        let mut l = self.binary(0)?;
-        let mut res = None;
-        while matches!(self.op(), "==" | "!=" | "<" | ">" | "<=" | ">=") {
-            let op = self.op().to_string();
+        let mut v = self.binary(0)?;
+        if self.op() == "?" {
             self.i += 1;
-            let r = self.binary(0)?;
-            let ord = match (&l, &r) {
-                (Val::Int(a), Val::Int(b)) => Some(a.cmp(b)),
-                _ => l.f().partial_cmp(&r.f()),
-            };
-            let hit = match op.as_str() {
-                "==" => ord.is_some_and(|o| o.is_eq()),
-                "!=" => !ord.is_some_and(|o| o.is_eq()),
-                "<" => ord.is_some_and(|o| o.is_lt()),
-                ">" => ord.is_some_and(|o| o.is_gt()),
-                "<=" => ord.is_some_and(|o| o.is_le()),
-                _ => ord.is_some_and(|o| o.is_ge()),
-            };
-            res = Some(res.unwrap_or(true) && hit);
-            l = r;
+            let a = self.ternary()?;
+            self.expect(":")?;
+            let b = self.ternary()?;
+            v = v.and_then(|c| if c.truth() { a } else { b });
         }
-        Some(res.map_or(l, Val::int))
+        self.depth -= 1;
+        Ok(v)
     }
-    /// | ^ & shifts +- */% by level
-    fn binary(&mut self, level: usize) -> Option<Val> {
-        const OPS: [&[&str]; 6] = [&["|"], &["^"], &["&"], &["<<", ">>"], &["+", "-"], &["*", "/", "%"]];
-        if level == OPS.len() {
+
+    fn binary(&mut self, level: usize) -> Part {
+        if level == LEVELS.len() {
             return self.unary();
         }
         let mut x = self.binary(level + 1)?;
-        while let Some(op) = OPS[level].iter().find(|o| **o == self.op()) {
+        while LEVELS[level].contains(&self.op()) {
+            let op = self.op();
             self.i += 1;
             let y = self.binary(level + 1)?;
-            x = apply(op, x, y)?;
+            x = apply(op, x, y);
         }
-        Some(x)
+        Ok(x)
     }
-    fn unary(&mut self) -> Option<Val> {
-        if self.eat("-") {
-            return Some(match self.unary()? {
-                Val::Int(i) => Val::Int(-i),
-                Val::Float(f) => Val::Float(-f),
+
+    fn unary(&mut self) -> Part {
+        let from = self.i;
+        while matches!(self.op(), "-" | "+" | "!" | "~" | "|" | "~|") {
+            self.i += 1;
+        }
+        let to = self.i;
+        let mut v = self.atom()?;
+        for (_, op) in self.toks[from..to].iter().rev() {
+            v = v.and_then(|x| match (*op, x) {
+                ("+", x) => Some(x),
+                ("-", Val::Int(i)) => Some(Val::Int(-i)),
+                ("-", Val::Float(f)) => Some(Val::Float(-f)),
+                ("!", x) => Some(Val::int(!x.truth())),
+                ("~", Val::Int(i)) => Some(Val::Int(-i - 1)),
+                ("|", Val::Int(i)) => Some(Val::int(!i.is_zero())),
+                ("~|", Val::Int(i)) => Some(Val::int(i.is_zero())),
+                _ => None,
             });
         }
-        if self.eat("+") {
-            return self.unary();
-        }
-        if self.eat("~") {
-            return match self.unary()? {
-                Val::Int(i) => Some(Val::Int(-i - 1)),
-                _ => None,
-            };
-        }
-        let x = self.atom()?;
-        if self.eat("**") {
-            let y = self.unary()?;
-            return apply("**", x, y);
-        }
-        Some(x)
+        Ok(v)
     }
-    fn atom(&mut self) -> Option<Val> {
-        let t = self.v.get(self.i)?;
+
+    fn atom(&mut self) -> Part {
+        let &(kind, s) = self.toks.get(self.i).ok_or(Syntax)?;
         self.i += 1;
-        match t {
-            P::Num(v) => Some(v.clone()),
-            P::Op("(") => {
-                let x = self.or()?;
-                self.eat(")").then_some(x)
-            }
-            P::Fun(log) => {
-                if !self.eat("(") {
-                    return None;
+        match kind {
+            Raw::Num => Ok(num_value(s)),
+            Raw::Id | Raw::Esc => {
+                let (mut package, mut name) = (None, s);
+                while self.op() == "::" {
+                    self.i += 1;
+                    let Some((Raw::Id | Raw::Esc, n)) = self.toks.get(self.i) else { return Err(Syntax) };
+                    (package, name) = (Some(name), n);
+                    self.i += 1;
                 }
-                let x = self.or()?;
-                if !self.eat(")") {
-                    return None;
-                }
-                if *log { Some(Val::Int(clog2(&x.to_int()?))) } else { Some(x) }
+                Ok(match package {
+                    Some(p) => self.env.scoped(p, name),
+                    None => self.env.look(name).cloned(),
+                })
             }
-            _ => None,
+            Raw::Op if s == "(" => {
+                let v = self.ternary()?;
+                self.expect(")")?;
+                Ok(v)
+            }
+            Raw::Sys if matches!(s, "$clog2" | "$signed" | "$unsigned") => {
+                self.expect("(")?;
+                let v = self.ternary()?;
+                self.expect(")")?;
+                Ok(if s == "$clog2" { v.and_then(|x| Some(Val::Int(clog2(&x.to_int()?)))) } else { v })
+            }
+            _ => Err(Syntax),
         }
     }
 }
 
-const MAX_BITS: u64 = 1 << 20;
+const MAX_BITS: u64 = 1 << 20; // don't work out absurdly large powers and shifts
 
-fn apply(op: &str, x: Val, y: Val) -> Option<Val> {
-    if let (Val::Int(a), Val::Int(b)) = (&x, &y) {
-        return Some(Val::Int(match op {
-            "|" => a | b,
-            "^" => a ^ b,
-            "&" => a & b,
-            "+" => a + b,
-            "-" => a - b,
-            "*" => a * b,
-            "/" | "%" if b.is_zero() => return None,
-            "/" => a.div_floor(b),
-            "%" => a.mod_floor(b),
-            ">>" => a >> b.to_u64()?,
-            "<<" => a << b.to_u64().filter(|n| *n < MAX_BITS)?,
-            _ => {
-                let p = a.pow(b.abs().to_u32().filter(|n| *n as u64 * a.bits() < MAX_BITS)?);
-                if b.is_negative() {
-                    // a plain division gives the same digits on every machine; powf may not
-                    return if p.is_zero() { None } else { Some(Val::Float(1.0 / Val::Int(p).f())) };
-                }
-                p
-            }
-        }));
+fn apply(op: &str, x: Option<Val>, y: Option<Val>) -> Option<Val> {
+    let truth = |v: &Option<Val>| v.as_ref().map(|v| v.truth());
+    match (op, truth(&x), truth(&y)) {
+        ("&&", Some(false), _) | ("&&", _, Some(false)) => return Some(Val::int(false)),
+        ("||", Some(true), _) | ("||", _, Some(true)) => return Some(Val::int(true)),
+        ("&&" | "||", Some(_), Some(_)) => return Some(Val::int(op == "&&")),
+        _ => {}
     }
-    let (a, b) = (x.f(), y.f());
-    Some(Val::Float(match op {
+    let (x, y) = (x?, y?);
+    let (a, b) = match (&x, &y) {
+        (Val::Int(a), Val::Int(b)) => (a, b),
+        _ => return apply_real(op, x.f(), y.f()),
+    };
+    let amount = || b.to_u64().filter(|n| *n < MAX_BITS);
+    Some(Val::Int(match op {
+        "==" | "===" => return Some(Val::int(a == b)),
+        "!=" | "!==" => return Some(Val::int(a != b)),
+        "<" => return Some(Val::int(a < b)),
+        "<=" => return Some(Val::int(a <= b)),
+        ">" => return Some(Val::int(a > b)),
+        ">=" => return Some(Val::int(a >= b)),
+        "|" => a | b,
+        "&" => a & b,
+        "^" => a ^ b,
+        "~^" | "^~" => -(a ^ b) - 1,
         "+" => a + b,
         "-" => a - b,
         "*" => a * b,
-        "/" | "%" if b == 0.0 => return None,
-        "/" => (a / b).floor(),
-        "%" => a - b * (a / b).floor(),
-        "**" => a.powf(b),
+        "/" | "%" if b.is_zero() => return None,
+        "/" => a / b, // both cut towards zero
+        "%" => a % b,
+        "**" if b.is_negative() => {
+            // integer power: a fraction becomes 0
+            if a.is_zero() {
+                return None;
+            }
+            if !a.abs().is_one() {
+                BigInt::zero()
+            } else if b.bit(0) {
+                a.clone()
+            } else {
+                BigInt::one()
+            }
+        }
+        "**" => a.pow(b.to_u32().filter(|n| *n as u64 * a.bits() < MAX_BITS)?),
+        ">>" | ">>>" if b.is_negative() => return None,
+        // shifting out every bit leaves 0, or -1 for a negative number
+        ">>" | ">>>" => a >> b.to_u64().unwrap_or(u64::MAX).min(a.bits() + 1),
+        "<<" | "<<<" => a << amount()?,
         _ => return None,
     }))
+}
+
+fn apply_real(op: &str, a: f64, b: f64) -> Option<Val> {
+    let v = match op {
+        "+" => a + b,
+        "-" => a - b,
+        "*" => a * b,
+        "/" => a / b,
+        "**" => a.powf(b),
+        "==" => return Some(Val::int(a == b)),
+        "!=" => return Some(Val::int(a != b)),
+        "<" => return Some(Val::int(a < b)),
+        "<=" => return Some(Val::int(a <= b)),
+        ">" => return Some(Val::int(a > b)),
+        ">=" => return Some(Val::int(a >= b)),
+        _ => return None, // %, shifts and bitwise operators take integers only
+    };
+    v.is_finite().then_some(Val::Float(v))
 }
 
 /// Number of elements of a dimension such as [7:0], [N] or [i+:4].
@@ -366,22 +343,25 @@ pub fn dim_size(dim: &str, env: &dyn Look) -> Option<BigInt> {
     let s = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or(s);
     let b = s.as_bytes();
     let mut depth = 0;
+    let mut choices = 0; // a ? b : c inside the range: its ':' doesn't split it
     for i in 0..b.len() {
         match b[i] {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth -= 1,
             _ if depth != 0 => {}
+            b'?' => choices += 1,
             b'+' | b'-' if b.get(i + 1) == Some(&b':') => return evaluate(&s[i + 2..], env)?.to_int(),
             b':' if b.get(i + 1) != Some(&b':') && (i == 0 || b[i - 1] != b':') => {
+                if choices > 0 {
+                    choices -= 1;
+                    continue;
+                }
                 let x = evaluate(&s[..i], env)?.to_int()?;
                 let y = evaluate(&s[i + 1..], env)?.to_int()?;
                 return Some((x - y).abs() + 1);
             }
             _ => {}
         }
-    }
-    if matches!(s.trim(), "" | "$") {
-        return None;
     }
     evaluate(s, env)?.to_int()
 }
@@ -394,30 +374,51 @@ mod tests {
         let mut env = Vals::new();
         env.insert("W", Val::Int(8.into()));
         env.insert("NEG", Val::Int((-3).into()));
+        env.insert("R", Val::Float(4.0));
+        env.insert("EN", Val::Int(0.into()));
         evaluate(s, &env).map_or("none".into(), |v| v.to_string())
     }
 
+    /// The same list as in the Python version's tests.
     #[test]
     fn values() {
-        assert_eq!(ev("$clog2(W+1)"), "4");
-        assert_eq!(ev("W > 4 ? W*2 : 0"), "16");
-        assert_eq!(ev("8'hF_F + 'b11"), "258");
-        assert_eq!(ev("-7/2"), "-4");
-        assert_eq!(ev("NEG**2"), "-9");
-        assert_eq!(ev("2**-1"), "0.5");
-        assert_eq!(ev("0**-1"), "none");
-        assert_eq!(ev("3.0*2"), "6");
-        assert_eq!(ev("4'bxx00"), "none");
-        assert_eq!(ev("pkg::W"), "none");
-        assert_eq!(ev("W && !0 || 0"), "1");
-        assert_eq!(ev("128'hffffffffffffffffffffffffffffffff"), "340282366920938463463374607431768211455");
+        for (text, want) in [
+            ("$clog2(W+1)", "4"), ("8'hF_F + 'b11", "258"), ("4'bxx00", "none"), ("pkg::W", "none"),
+            ("128'hffffffffffffffffffffffffffffffff", "340282366920938463463374607431768211455"),
+            ("7/2", "3"), ("-7/2", "-3"), ("7/-2", "-3"), ("-7%3", "-1"), ("7%-3", "1"), ("10/4.0", "2.5"),
+            ("10/R", "2.5"), ("-2**2", "4"), ("NEG**2", "9"), ("2**-1", "0"), ("2.0**-1", "0.5"), ("2**3**2", "64"),
+            ("!EN == 1", "1"), ("6 & 3 == 3", "0"), ("1 | 2 == 3", "1"), ("3 && 5", "1"), ("1 << 2 + 1", "8"),
+            ("5 > 3 > 2", "0"), ("(EN ? W : 1) - 1", "0"), ("EN ? 1 : W > 4 ? 2 : 3", "2"), ("1 ? W : NOPE", "8"),
+            ("0 && NOPE", "0"), ("1 || NOPE", "1"), ("~|EN", "1"), ("$clog2(W) + $clog2(9)", "7"), ("1/0", "none"),
+            ("1.0/0", "none"), ("NOPE && 1", "none"), ("5.5 % 2", "none"), ("(1", "none"), ("1 2", "none"),
+            ("2**2000000", "none"), ("0.1 + 0.2", "0.3"), ("R", "4.0"), ("2e-9 * 1", "2e-09"), ("-8 >> 100", "-1"),
+        ] {
+            assert_eq!(ev(text), want, "{text}");
+        }
+        // real powers may differ in the last digits from machine to machine
+        let Some(Val::Float(p)) = evaluate("10.0 ** -3", &Vals::new()) else { panic!() };
+        assert!((p - 1e-3).abs() <= 1e-9 * 1e-3);
     }
 
     #[test]
     fn dims() {
-        let env = Vals::new();
-        assert_eq!(dim_size("[7:0]", &env), Some(8.into()));
-        assert_eq!(dim_size("[4]", &env), Some(4.into()));
-        assert_eq!(dim_size("[$]", &env), None);
+        let mut env = Vals::new();
+        env.insert("R", Val::Float(7.6));
+        for (dim, want) in [
+            ("[7:0]", Some(8)), ("[4]", Some(4)), ("[$]", None), ("[]", None), ("[i+:4]", Some(4)), ("[R-1:0]", Some(8)),
+            ("[7.4999999999:0]", Some(8)), ("[2.5:0]", Some(4)), ("[7.9999999999-1:0]", Some(8)),
+            ("[1 ? 7 : 3 : 0]", Some(8)), ("[(0 ? 7 : 3):0]", Some(4)),
+        ] {
+            assert_eq!(dim_size(dim, &env), want.map(BigInt::from), "{dim}");
+        }
+    }
+
+    #[test]
+    fn parameter_types() {
+        let t = |v: Val, d: &str| v.typed(d).unwrap().to_string();
+        assert_eq!(t(Val::Float(2.5), "int"), "3");
+        assert_eq!(t(Val::Float(-2.5), "logic [3:0]"), "-3");
+        assert_eq!(t(Val::Float(2.5), ""), "2.5");
+        assert_eq!(t(Val::Int(2.into()), "real"), "2.0");
     }
 }

@@ -887,7 +887,7 @@ impl Design {
         }
         let value = |env: &Vals, text: &str| evaluate(text, &InPackage { design: self, name, vals: env, done });
         for x in &p.params {
-            if let Some(v) = value(&env, x.value.str()) {
+            if let Some(v) = value(&env, x.value.str()).and_then(|v| v.typed(x.dtype.str())) {
                 env.insert(x.name.str(), v);
             }
         }
@@ -956,7 +956,7 @@ impl Design {
                 (Some(_), None) => evaluate(text.str(), &self.empty_env()),
                 _ => None,
             };
-            if let Some(v) = v.or_else(|| evaluate(text.str(), &env)) {
+            if let Some(v) = v.or_else(|| evaluate(text.str(), &env)).and_then(|v| v.typed(p.dtype.str())) {
                 env.vals.insert(p.name.str(), v);
             }
         }

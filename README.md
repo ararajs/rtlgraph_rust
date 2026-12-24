@@ -98,4 +98,6 @@ Most of the RTL time is opening the 5,288 files.
 
 GitHub also runs the core tests under Miri, which finds invalid memory use, data races and leaks.
 
+The comparisons need text and integers to match exactly, and real numbers to 9 digits (`tests/same.py`).
+
 The layout is in three parts: `core` (parser, design database, generators), `cli` and `gui`.

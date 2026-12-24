@@ -122,7 +122,11 @@ pub fn detail(d: &Design, name: &str, out: &mut dyn Write) -> Result<i32> {
         let wn = pins.iter().map(|p| p.name.chars().count()).max().unwrap_or(0);
         for p in &pins {
             let mut w = p.width_label();
-            if !w.is_empty() && !w.starts_with('[') {
+            if w.starts_with('[') {
+                w.pop();
+                w = w.trim_start_matches('[').to_string();
+            }
+            if !w.is_empty() {
                 w = format!("[{w}]");
             }
             let arrow = match p.direction {

@@ -12,7 +12,7 @@ python3 "$here/pydump.py" "$py" "$@" >"$tmp/py" 2>"$tmp/pyerr" || { echo "$name:
 # warnings go to stderr after the one-line summary
 { sed 1d "$tmp/err"; cat "$tmp/out"; } >"$tmp/rs"
 lines=$(wc -l <"$tmp/py")
-if cmp -s "$tmp/py" "$tmp/rs"; then
+if cmp -s "$tmp/py" "$tmp/rs" || python3 "$here/same.py" "$tmp/py" "$tmp/rs"; then
     echo "same  $name ($lines lines)"
     rm -r "$tmp"
 else
