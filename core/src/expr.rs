@@ -57,6 +57,10 @@ pub type Vals = HashMap<&'static str, Val>;
 /// Anything that knows the values of names.
 pub trait Look {
     fn look(&self, name: &str) -> Option<&Val>;
+    /// Value of pkg::NAME.
+    fn scoped(&self, _package: &str, _name: &str) -> Option<Val> {
+        None
+    }
 }
 impl Look for Vals {
     fn look(&self, name: &str) -> Option<&Val> {
@@ -126,14 +130,22 @@ fn eval_tokens(t: &[T], env: &dyn Look) -> Option<Val> {
         return ternary(t, env);
     }
     let mut v = Vec::with_capacity(t.len());
-    for &(k, s) in t {
+    // a negative constant takes part as "-N", as text would
+    let push = |v: &mut Vec<P>, x: Val| match x {
+        Val::Int(i) if i.is_negative() => v.extend([P::Op("-"), P::Num(Val::Int(-i))]),
+        Val::Float(f) if f < 0.0 => v.extend([P::Op("-"), P::Num(Val::Float(-f))]),
+        x => v.push(P::Num(x)),
+    };
+    let mut it = t.iter().copied().enumerate();
+    while let Some((n, (k, s))) = it.next() {
         match k {
             Raw::Num => v.push(P::Num(num_value(s)?)),
-            Raw::Id | Raw::Esc => match env.look(s)? {
-                // a negative constant takes part as "-N", as text would
-                Val::Int(i) if i.is_negative() => v.extend([P::Op("-"), P::Num(Val::Int(-i))]),
-                Val::Float(f) if *f < 0.0 => v.extend([P::Op("-"), P::Num(Val::Float(-f))]),
-                x => v.push(P::Num(x.clone())),
+            Raw::Id | Raw::Esc => match t.get(n + 1..n + 3) {
+                Some(&[(_, "::"), (Raw::Id | Raw::Esc, name)]) => {
+                    push(&mut v, env.scoped(s, name)?);
+                    it.nth(1);
+                }
+                _ => push(&mut v, env.look(s)?.clone()),
             },
             Raw::Sys => match s {
                 "$clog2" | "$signed" | "$unsigned" => v.push(P::Fun(s == "$clog2")),

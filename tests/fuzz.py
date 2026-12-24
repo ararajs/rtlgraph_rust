@@ -35,7 +35,8 @@ EXTRA = ("begin end ( ) [ ] { } ; , : . = <= # @ ` `` ' '{ :: * ? `ifdef `ifndef
 
 def sources():
     out = [open(p, encoding="utf-8").read() for p in
-           glob.glob(REPO + "/examples/rtl/**/*.*v*", recursive=True) + glob.glob(REPO + "/tests/data/*")]
+           glob.glob(REPO + "/examples/rtl/**/*.*v*", recursive=True) + glob.glob(REPO + "/tests/data/*")
+           + glob.glob(HERE + "/data/packages/*")]
     text = open(REPO + "/tests/test_rtlgraph.py", encoding="utf-8").read()
     for m in re.finditer(r'"((?:[^"\\\n]|\\.)*)"(?:\s*\n\s*"((?:[^"\\\n]|\\.)*)")*', text):
         parts = re.findall(r'"((?:[^"\\\n]|\\.)*)"', m.group(0))

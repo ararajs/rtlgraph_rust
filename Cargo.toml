@@ -15,6 +15,7 @@ strip = true
 
 [profile.dev]
 opt-level = 1
+debug = false
 
 # quick builds while working: cargo build --profile quick
 [profile.quick]

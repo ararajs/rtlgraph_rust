@@ -49,6 +49,11 @@ fn tricky_syntax() {
 }
 
 #[test]
+fn package_constants() {
+    golden("packages.txt", &["tests/data/packages"]);
+}
+
+#[test]
 fn any_file_order() {
     golden("order.txt", &["tests/data/order"]);
 }

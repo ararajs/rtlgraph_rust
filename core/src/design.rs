@@ -60,8 +60,34 @@ pub struct Env {
     types: HashMap<&'static str, Sym>,
     /// constants of imported packages; later ones win
     bases: Vec<Arc<Vals>>,
+    /// constants of every package, for pkg::NAME
+    packages: Arc<Packages>,
 }
+type Packages = HashMap<&'static str, Arc<Vals>>;
+
+/// What the text inside a package can refer to while its constants are worked out.
+struct InPackage<'a> {
+    design: &'a Design,
+    name: &'static str,
+    vals: &'a Vals,
+    done: &'a RefCell<Packages>,
+}
+impl Look for InPackage<'_> {
+    fn look(&self, name: &str) -> Option<&Val> {
+        self.vals.get(name)
+    }
+    fn scoped(&self, package: &str, name: &str) -> Option<Val> {
+        if package == self.name {
+            return self.vals.get(name).cloned();
+        }
+        self.design.package_vals(package, self.done).get(name).cloned()
+    }
+}
+
 impl Look for Env {
+    fn scoped(&self, package: &str, name: &str) -> Option<Val> {
+        self.packages.get(package)?.get(name).cloned()
+    }
     fn look(&self, name: &str) -> Option<&Val> {
         self.vals.get(name).or_else(|| self.bases.iter().rev().find_map(|b| b.get(name)))
     }
@@ -129,7 +155,8 @@ pub struct Design {
     pub stats: Stats,
     td_all: HashMap<&'static str, TdRef>,
     td_pkg: HashMap<(usize, &'static str), usize>,
-    pkg_envs: RefCell<HashMap<Sym, Arc<Vals>>>,
+    pkg_named: HashMap<&'static str, usize>,
+    pkg_vals: Arc<Packages>,
     unit_envs: RefCell<HashMap<Sym, Arc<Env>>>,
     td_widths: RefCell<HashMap<(Sym, Sym), Option<i128>>>,
     pub(crate) texts: RefCell<HashMap<Sym, Arc<crate::check::SrcText>>>,
@@ -713,6 +740,12 @@ impl Design {
                 self.td_pkg.entry((p, t.name.str())).or_insert(i);
             }
         }
+        self.pkg_named = self.packages.iter().map(|&p| (self.all[p].name.str(), p)).collect();
+        let done = RefCell::default();
+        for &p in &self.packages {
+            self.package_vals(self.all[p].name.str(), &done);
+        }
+        self.pkg_vals = Arc::new(done.into_inner());
     }
 
     // -- queries ---------------------------------------------------------------
@@ -839,17 +872,22 @@ impl Design {
         self.td_all.get(name).map(|&r| self.td(r))
     }
 
-    fn package_vals(&self, name: Sym, seen: &mut HashSet<Sym>) -> Vals {
+    /// Constants of a package: parameters, enum items, and what it imports.
+    fn package_vals(&self, name: &str, done: &RefCell<Packages>) -> Arc<Vals> {
+        if let Some(v) = done.borrow().get(name) {
+            return v.clone();
+        }
+        let Some(&p) = self.pkg_named.get(name) else { return Arc::default() };
+        let p = &self.all[p];
+        let name = p.name.str();
+        done.borrow_mut().insert(name, Arc::default()); // packages that use each other end here
         let mut env = Vals::new();
-        let Some(p) = self.package(name) else { return env };
-        if !seen.insert(name) {
-            return env;
-        }
         for i in &p.imports {
-            env.extend(self.package_vals(*i, seen));
+            env.extend(self.package_vals(i.str(), done).iter().map(|(k, v)| (*k, v.clone())));
         }
+        let value = |env: &Vals, text: &str| evaluate(text, &InPackage { design: self, name, vals: env, done });
         for x in &p.params {
-            if let Some(v) = evaluate(x.value.str(), &env) {
+            if let Some(v) = value(&env, x.value.str()) {
                 env.insert(x.name.str(), v);
             }
         }
@@ -857,7 +895,7 @@ impl Design {
             let mut next = Val::Int(0.into());
             for it in &t.items {
                 let (n, v) = it.str().split_once('=').unwrap_or((it.str(), ""));
-                if let Some(x) = evaluate(v, &env) {
+                if let Some(x) = value(&env, v) {
                     next = x;
                 }
                 env.insert(n.trim(), next.clone());
@@ -867,16 +905,18 @@ impl Design {
                 };
             }
         }
+        let env = Arc::new(env);
+        done.borrow_mut().insert(name, env.clone());
         env
     }
 
     fn package_env(&self, name: Sym) -> Arc<Vals> {
-        if let Some(e) = self.pkg_envs.borrow().get(&name) {
-            return e.clone();
-        }
-        let e = Arc::new(self.package_vals(name, &mut HashSet::new()));
-        self.pkg_envs.borrow_mut().insert(name, e.clone());
-        e
+        self.pkg_vals.get(name.str()).cloned().unwrap_or_default()
+    }
+
+    /// Nothing of its own, but pkg::NAME works.
+    fn empty_env(&self) -> Env {
+        Env { packages: self.pkg_vals.clone(), ..Default::default() }
     }
 
     /// A unit's parameters with their default values.
@@ -893,7 +933,7 @@ impl Design {
 
     /// A unit's parameters; `overrides` are an instance's #( ), evaluated in `parent`.
     pub fn param_env(&self, u: &Unit, overrides: &[(Sym, Sym)], parent: Option<&Env>) -> Env {
-        let mut env = Env::default();
+        let mut env = self.empty_env();
         env.bases = u.imports.iter().map(|i| self.package_env(*i)).collect();
         let mut over: HashMap<Sym, Sym> = HashMap::new();
         let mut plain = u.params.iter().filter(|p| !p.local);
@@ -913,7 +953,7 @@ impl Design {
             }
             let v = match (o, parent) {
                 (Some(_), Some(pe)) => evaluate(text.str(), pe),
-                (Some(_), None) => evaluate(text.str(), &Vals::new()),
+                (Some(_), None) => evaluate(text.str(), &self.empty_env()),
                 _ => None,
             };
             if let Some(v) = v.or_else(|| evaluate(text.str(), &env)) {
@@ -963,11 +1003,11 @@ impl Design {
     /// The names a typedef's own text can use: values, and the unit it is in.
     pub fn typedef_scope(&self, td: &Typedef) -> (Arc<Env>, Option<&Unit>) {
         if let Some(p) = self.package(td.scope) {
-            (Arc::new(Env { bases: vec![self.package_env(td.scope)], ..Default::default() }), Some(p))
+            (Arc::new(Env { bases: vec![self.package_env(td.scope)], ..self.empty_env() }), Some(p))
         } else if let Some(u) = self.module(td.scope) {
             (self.default_env(u), Some(u))
         } else {
-            (Arc::default(), None)
+            (Arc::new(self.empty_env()), None)
         }
     }
 
