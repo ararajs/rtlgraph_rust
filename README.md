@@ -9,15 +9,16 @@ This is the Rust version of [rtlgraph](https://github.com/ararajs/rtlgraph), whi
 - `rtlgraph`: the command line. One file, with nothing to install next to it.
 - `rtlgraph-gui`: the window. It needs OpenGL.
 
-## Building
+## Getting the programs
 
-With Rust installed:
+Every push builds and tests them on GitHub: open the latest run in the Actions tab and take `rtlgraph-linux-x86_64` or `rtlgraph-windows-x86_64` under Artifacts. Pushing a tag such as `v0.1.0` puts them on a release.
 
-```
-cargo build --release
-```
+- **Linux:** `rtlgraph` is fully static and runs on any 64-bit Linux. `rtlgraph-gui` needs glibc 2.28 or later (RHEL 8, Ubuntu 20.04) and OpenGL.
+- **Windows:** nothing to install.
 
-The programs end up in `target/release`. For a server, build on Linux with `cargo build --release -p rtlgraph`. Only the command line is needed there.
+Keep the two programs in the same folder, so that `rtlgraph` can open the window.
+
+To build them yourself, with Rust installed, run `cargo build --release`. They end up in `target/release`. `cargo build --release -p rtlgraph` makes only the command line, which is much quicker.
 
 ## Command line
 
