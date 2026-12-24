@@ -93,6 +93,11 @@ impl Interner {
         it
     }
 
+    /// How many different strings are stored.
+    pub fn count(&self) -> usize {
+        self.len as usize
+    }
+
     pub fn intern(&mut self, s: &str) -> Sym {
         let h = hash(s.as_bytes());
         let mut i = h as usize & self.mask;
@@ -168,4 +173,48 @@ static INTERNER: OnceLock<Mutex<Interner>> = OnceLock::new();
 /// Lock the interner.  Held for a whole build; nothing else may intern meanwhile.
 pub fn lock() -> MutexGuard<'static, Interner> {
     INTERNER.get_or_init(|| Mutex::new(Interner::new())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// More names than the first segment holds, long ones, and growth of the table.
+    /// This is the code with `unsafe` in it, so it is also run under Miri.
+    #[test]
+    fn many_names() {
+        let n = if cfg!(miri) { 9_000 } else { 200_000 };
+        let name = |i: usize| match i % 1000 {
+            7 => format!("{i}{}", "x".repeat(5000)),
+            _ => format!("net_{i}"),
+        };
+        let mut it = lock();
+        let v: Vec<Sym> = (0..n).map(|i| it.intern(&name(i))).collect();
+        let before = it.count();
+        for (i, s) in v.iter().enumerate() {
+            assert_eq!(s.str(), name(i));
+            assert_eq!(it.intern(&name(i)), *s);
+        }
+        assert_eq!(it.count(), before);
+        assert_eq!(it.intern(""), Sym(0));
+        assert_eq!(NONE.str(), "");
+    }
+
+    /// Reading needs no lock, also while another thread adds names.
+    #[test]
+    fn read_while_adding() {
+        let n = if cfg!(miri) { 300 } else { 20_000 };
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Sym)>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                for i in 0..n {
+                    let sym = lock().intern(&format!("shared_{i}"));
+                    tx.send((i, sym)).unwrap();
+                }
+            });
+            for (i, sym) in rx {
+                assert_eq!(sym.str(), format!("shared_{i}"));
+            }
+        });
+    }
 }

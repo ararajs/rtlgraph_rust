@@ -59,6 +59,47 @@ jobs:
           path: rtlgraph-linux-x86_64.tar.gz
           if-no-files-found: error
 
+  # Load four designs again and again: memory must not keep growing.
+  memory:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        shell: bash
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - name: Repeated loads
+        shell: bash
+        run: |
+          python tests/make_bench.py target/bench 12
+          sh tests/memory.sh target/bench | tee memory.txt
+          ! grep -q LEAK memory.txt && [ "$(grep -c 'grown since' memory.txt)" = 4 ]
+
+  # Miri runs the tests in an interpreter that reports invalid memory use, data races and
+  # leaks, for our code and for the libraries behind it.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust nightly with Miri
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src
+          cargo +nightly miri setup
+      - name: Unit tests
+        run: cargo +nightly miri test --locked -p rtlgraph-core --lib
+      - name: A small design, from files to generated code
+        run: cargo +nightly miri test --locked -p rtlgraph-core --test whole
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation
+
   # Use the packed Linux programs the way a user would.
   check-linux:
     needs: linux
@@ -124,7 +165,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, check-linux, windows]
+    needs: [linux, check-linux, windows, memory, miri]
     runs-on: ubuntu-latest
     permissions:
       contents: write

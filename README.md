@@ -93,6 +93,9 @@ Most of the RTL time is opening the 5,288 files.
 - `tests/compare.sh NAME sources...`: compare both on a design
 - `tests/suite_compare.py`: compare both on every design in the Python test suite
 - `tests/fuzz.py`: compare both on randomly damaged sources
+- `tests/memory.sh`: load four designs up to 2,000 times in one process and fail if it keeps a single byte more (this one doesn't need the Python version)
 - `tests/make_bench.py` and `tests/bench.py`: the benchmark
+
+GitHub also runs the core tests under Miri, which finds invalid memory use, data races and leaks.
 
 The layout is in three parts: `core` (parser, design database, generators), `cli` and `gui`.
