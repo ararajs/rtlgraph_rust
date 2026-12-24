@@ -338,10 +338,12 @@ fn apply(op: &str, x: Val, y: Val) -> Option<Val> {
             ">>" => a >> b.to_u64()?,
             "<<" => a << b.to_u64().filter(|n| *n < MAX_BITS)?,
             _ => {
+                let p = a.pow(b.abs().to_u32().filter(|n| *n as u64 * a.bits() < MAX_BITS)?);
                 if b.is_negative() {
-                    return if a.is_zero() { None } else { Some(Val::Float(x.f().powf(y.f()))) };
+                    // a plain division gives the same digits on every machine; powf may not
+                    return if p.is_zero() { None } else { Some(Val::Float(1.0 / Val::Int(p).f())) };
                 }
-                a.pow(b.to_u32().filter(|n| *n as u64 * a.bits() < MAX_BITS)?)
+                p
             }
         }));
     }
@@ -403,6 +405,7 @@ mod tests {
         assert_eq!(ev("-7/2"), "-4");
         assert_eq!(ev("NEG**2"), "-9");
         assert_eq!(ev("2**-1"), "0.5");
+        assert_eq!(ev("0**-1"), "none");
         assert_eq!(ev("3.0*2"), "6");
         assert_eq!(ev("4'bxx00"), "none");
         assert_eq!(ev("pkg::W"), "none");
