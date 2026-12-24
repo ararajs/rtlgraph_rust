@@ -1,0 +1,11 @@
+[package]
+name = "rtlgraph"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rtlgraph"
+path = "src/main.rs"
+
+[dependencies]
+rtlgraph-core = { path = "../core" }

@@ -1,0 +1,10 @@
+[package]
+name = "rtlgraph-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
