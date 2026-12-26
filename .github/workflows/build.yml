@@ -47,7 +47,7 @@ jobs:
       - name: Pack
         run: |
           mkdir -p dist/rtlgraph
-          cp target/x86_64-unknown-linux-musl/release/rtlgraph target/release/rtlgraph-gui README.md dist/rtlgraph/
+          cp target/x86_64-unknown-linux-musl/release/rtlgraph target/release/rtlgraph-gui README.md LICENSE dist/rtlgraph/
           tar -C dist -czf rtlgraph-linux-x86_64.tar.gz rtlgraph
           file dist/rtlgraph/rtlgraph
           ldd dist/rtlgraph/rtlgraph || true
@@ -155,7 +155,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist/rtlgraph
-          cp target/release/rtlgraph.exe target/release/rtlgraph-gui.exe README.md dist/rtlgraph/
+          cp target/release/rtlgraph.exe target/release/rtlgraph-gui.exe README.md LICENSE dist/rtlgraph/
           cd dist && 7z a ../rtlgraph-windows-x86_64.zip rtlgraph
       - uses: actions/upload-artifact@v7
         with:

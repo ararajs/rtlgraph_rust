@@ -104,4 +104,4 @@ The layout is in three parts: `core` (parser, design database, generators), `cli
 
 ## License
 
-[MIT](LICENSE). Copyright (c) 2026 Aravind (ararajs).
+[MIT](LICENSE). Copyright (c) 2026 Aravind Raj Swaminathan (ararajs).
