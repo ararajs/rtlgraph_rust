@@ -101,3 +101,7 @@ GitHub also runs the core tests under Miri, which finds invalid memory use, data
 The comparisons need text and integers to match exactly, and real numbers to 9 digits (`tests/same.py`).
 
 The layout is in three parts: `core` (parser, design database, generators), `cli` and `gui`.
+
+## License
+
+[MIT](LICENSE). Copyright (c) 2026 Aravind (ararajs).
