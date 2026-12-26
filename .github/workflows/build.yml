@@ -115,7 +115,8 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/ararajs/rtlgraph.git ../python
           python3 tests/suite_compare.py ../python rtlgraph/rtlgraph
-          python3 tests/fuzz.py ../python rtlgraph/rtlgraph 40 "$GITHUB_RUN_NUMBER"000000 || true
+          # Capped, so that a runaway case cannot take the whole machine down.
+          (ulimit -v 6000000; timeout 120 python3 tests/fuzz.py ../python rtlgraph/rtlgraph 40 "$GITHUB_RUN_NUMBER"000000) || true
       - name: Without a display it prints the tree
         run: |
           env -u DISPLAY -u WAYLAND_DISPLAY rtlgraph/rtlgraph -f examples/files.f | tee tree.txt

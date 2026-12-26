@@ -15,6 +15,10 @@ use crate::pathutil::{dirname, join};
 use crate::sym::{Interner, Sym};
 
 const MAX_DEPTH: usize = 64;
+/// Characters one macro use may expand to, nested uses included.  A macro that ends up in
+/// its own arguments can double at every level, which the depth limit alone does not stop.
+/// Every use counts 20 on top of its text, so that many tiny ones stop soon as well.
+const MAX_TEXT: usize = 2_000_000;
 
 pub struct Macro {
     pub params: Params,
@@ -133,6 +137,8 @@ struct Pre<'a, 'b> {
     cond_label: Sym,
     active: bool,
     cur_ctx: u32,
+    expanded: usize,
+    too_deep: bool,
 }
 
 fn own_defines(l: &Lexed) -> HashSet<Sym> {
@@ -155,6 +161,7 @@ pub fn run(path: Sym, lexed: Lexed, sh: &mut Shared, it: &mut Interner) -> Outpu
     let mut p = Pre {
         sh, it, res: Output::default(), own: HashMap::new(), ctx_ids: HashMap::new(), conds: vec![],
         stack: vec![], cur_file: path, cond_label: kw::EMPTY, active: true, cur_ctx: 0,
+        expanded: 0, too_deep: false,
     };
     p.res.toks.reserve(n);
     p.cur_ctx = p.ctx();
@@ -586,6 +593,17 @@ impl Pre<'_, '_> {
         }
     }
 
+    /// Count the text of one more expansion.  True once the macro use has gone over the
+    /// limit, with one warning when it does.
+    fn too_long(&mut self, text: &str, name: Sym, line: u32) -> bool {
+        let before = self.expanded;
+        self.expanded += text.chars().count() + 20;
+        if self.expanded > MAX_TEXT && before <= MAX_TEXT {
+            self.warn(line, format!("macro text too long at `{name}, the rest is left out"));
+        }
+        self.expanded > MAX_TEXT
+    }
+
     fn expand(&mut self, name: Sym, line: u32) {
         let depth = self.stack.last().map_or(0, |f| f.depth);
         let Some(m) = self.lookup_late(name, true, line, true) else {
@@ -607,8 +625,16 @@ impl Pre<'_, '_> {
         };
         let depth = depth + 1;
         if depth > MAX_DEPTH {
-            self.warn(line, format!("macro recursion too deep at `{name}"));
+            // once per macro use
+            if !self.too_deep {
+                self.too_deep = true;
+                self.warn(line, format!("macro recursion too deep at `{name}"));
+            }
             return;
+        }
+        if depth == 1 {
+            self.expanded = 0;
+            self.too_deep = false;
         }
         let toks = if let Some(params) = &m.params {
             let args = match self.read_macro_args() {
@@ -620,8 +646,15 @@ impl Pre<'_, '_> {
                     Vec::new()
                 }
             };
-            Rc::new(lexer::lex(&substitute(&m.body, params, &args), self.it))
+            let text = substitute(&m.body, params, &args);
+            if self.too_long(&text, name, line) {
+                return;
+            }
+            Rc::new(lexer::lex(&text, self.it))
         } else {
+            if self.too_long(&m.body, name, line) {
+                return;
+            }
             let it = &mut *self.it;
             m.lexed.get_or_init(|| Rc::new(lexer::lex(&substitute(&m.body, &[], &[]), it))).clone()
         };
